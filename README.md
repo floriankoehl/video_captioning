@@ -4,7 +4,7 @@
 
 Built as a Data Science Capstone project at IMC University of Applied Sciences Krems (April 2026).  
 **Team:** Maya Churkina · Artur Volkov · Florian Koehl  
-**Supervisor:** Ruben Torrubiano
+**Supervisor:** Tingting Yuan
 
 ---
 
