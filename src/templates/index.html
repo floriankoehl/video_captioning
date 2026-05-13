@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nano Caption – Jetson Video Captioning</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #111; color: #eee; font-family: system-ui, sans-serif; }
+  header { padding: 12px 20px; background: #1a1a2e; display: flex;
+           align-items: center; justify-content: space-between; }
+  header h1 { font-size: 1.2rem; }
+  #stats { font-size: 0.85rem; color: #aaa; }
+  .container { display: flex; flex-direction: column; align-items: center;
+               padding: 16px; }
+  #stream { width: 100%; max-width: 720px; border-radius: 8px; }
+  #caption-box { margin-top: 12px; padding: 10px 18px; background: #1e1e2f;
+                 border-radius: 8px; max-width: 720px; width: 100%;
+                 min-height: 48px; font-size: 1.1rem; line-height: 1.5; }
+  .controls { margin-top: 16px; display: flex; gap: 12px; flex-wrap: wrap;
+              max-width: 720px; width: 100%; }
+  .controls label { font-size: 0.85rem; color: #aaa; }
+  .controls input, .controls select { background: #222; color: #eee;
+      border: 1px solid #444; border-radius: 4px; padding: 4px 8px; }
+  .controls button { padding: 6px 14px; background: #4361ee; color: #fff;
+      border: none; border-radius: 4px; cursor: pointer; }
+  .controls button:hover { background: #3a56d4; }
+</style>
+</head>
+<body>
+<header>
+  <h1>&#128249; Nano Caption</h1>
+  <span id="stats">loading…</span>
+</header>
+<div class="container">
+  <img id="stream" src="/video_feed" alt="camera stream">
+  <div id="caption-box">warming up…</div>
+  <div class="controls">
+    <div>
+      <label>Sample interval (s)</label><br>
+      <input id="interval" type="number" value="5" min="0.5" max="30" step="0.5">
+    </div>
+    <div>
+      <label>Max caption length</label><br>
+      <input id="maxlen" type="number" value="20" min="10" max="80" step="5">
+    </div>
+    <div>
+      <label>Beams</label><br>
+      <input id="beams" type="number" value="1" min="1" max="10">
+    </div>
+    <div>
+      <label>Resolution</label><br>
+      <select id="resolution">
+        <option value="320,240">320×240</option>
+        <option value="640,480">640×480</option>
+        <option value="960,720">960×720</option>
+        <option value="1280,720">1280×720</option>
+        <option value="1920,1080">1920×1080</option>
+      </select>
+    </div>
+    <div style="display:flex;align-items:flex-end">
+      <button onclick="applyConfig()">Apply</button>
+    </div>
+  </div>
+</div>
+<script>
+async function poll() {
+  try {
+    const r = await fetch("/api/caption");
+    const d = await r.json();
+    document.getElementById("caption-box").textContent = d.caption;
+    document.getElementById("stats").textContent =
+      `Inference: ${d.inference_ms.toFixed(0)} ms  |  FPS: ${d.fps.toFixed(1)}`;
+  } catch(e) {}
+  setTimeout(poll, 500);
+}
+poll();
+
+async function applyConfig() {
+  const res = document.getElementById("resolution").value.split(",");
+  const body = {
+    sample_interval: parseFloat(document.getElementById("interval").value),
+    max_length: parseInt(document.getElementById("maxlen").value),
+    num_beams: parseInt(document.getElementById("beams").value),
+    resolution: [parseInt(res[0]), parseInt(res[1])],
+  };
+  await fetch("/api/config", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  });
+  // Reconnect the stream after config change
+  await new Promise(r => setTimeout(r, 1000));
+  document.getElementById("stream").src = "/video_feed?" + Date.now();
+}
+</script>
+</body>
+</html>

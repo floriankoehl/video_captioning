@@ -1,0 +1,14 @@
+# Core
+opencv-python>=4.8
+numpy
+
+# Deep learning
+torch>=2.0
+torchvision>=0.15
+transformers>=4.30
+
+# Web server
+flask>=3.0
+
+# Image processing
+Pillow>=9.0

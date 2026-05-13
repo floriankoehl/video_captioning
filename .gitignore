@@ -1,0 +1,9 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+logs/*.csv
+models/
+*.onnx
+.env
