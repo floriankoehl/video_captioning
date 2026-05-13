@@ -149,11 +149,13 @@ def api_config():
                 if config["resolution"] != old_resolution:
                     with lock:
                         vc._cap.release()
+                        time.sleep(0.5)
+                        vc.camera_id = config["camera_id"]
                         vc.resolution = tuple(config["resolution"])
-                        vc._cap = cv2.VideoCapture(vc.camera_id)
+                        vc._cap = cv2.VideoCapture(config["camera_id"])
                         vc._cap.set(cv2.CAP_PROP_FRAME_WIDTH, config["resolution"][0])
                         vc._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config["resolution"][1])
-                    print(f"[config] resolution={vc.resolution}")
+                    print(f"[config] resolution={vc.resolution} camera={config['camera_id']}")
             return jsonify({"status": "ok", "config": config})
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)}), 500
