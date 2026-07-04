@@ -1,0 +1,215 @@
+\documentclass{imc-inf}
+
+\title{Nano Caption}
+\subtitle{From On-Device Video Captioning to a Distributed Local-Inference Architecture on the NVIDIA Jetson Nano}
+\thesistype{Data Science Capstone Project Report}
+\author{Florian Koehl \\[1em] Artur Volkov \\[1em] Maya Churkina}
+\supervisor{Tingting Yuan}
+\copyrightyear{2026}
+\submissiondate{05.07.2026}
+\keywords{Edge AI, Video Captioning, Vision-Language Models, Jetson Nano, Distributed Inference, Model Optimization, BLIP-2, ViT-GPT2}
+
+\usepackage{listings}
+\usepackage{booktabs}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    columns=fullflexible,
+    frame=single,
+    numbers=none
+}
+
+\begin{document}
+\frontmatter\maketitle{}
+
+\begin{declarations}\end{declarations}
+
+\begin{abstract}
+Nano Caption is a real-time video-captioning system built around the NVIDIA Jetson Nano. The project set out to test whether a low-cost edge device could turn a live camera feed into natural-language descriptions entirely on its own, without relying on cloud infrastructure. Over the course of the capstone, the system went through three distinct architectural stages. The first attempt used a MobileNetV2 image classifier, which was abandoned because it only produced single-word labels rather than descriptive sentences. The second stage replaced it with a ViT-GPT2 encoder-decoder model running entirely on the Nano, wrapped in a Flask web application with a live MJPEG stream, a REST API, and a background-threaded captioning loop so that video playback was never blocked by inference. This version worked, but caption generation took seven to ten seconds per frame, which is too slow for anything beyond delayed logging. Systematic benchmarking showed that the bottleneck was GPT-2's autoregressive decoding rather than the camera pipeline, and that camera resolution and frame-sampling interval had almost no effect on throughput. Dynamic INT8 quantization of the decoder reduced the model's on-disk footprint by roughly 75\% with no observable loss in caption quality, but did not address the underlying latency problem. In the final stage of the project, rather than purchasing access to a commercial frontier vision-language model through a paid API, the team repurposed a team member's own laptop (an RTX 4070 GPU) as a self-hosted inference server running BLIP-2, reachable from the Nano over the local network. This distributed architecture reduced caption latency to roughly 700--900\,ms while keeping the Nano responsible for what it does well: camera capture, frame sampling, and serving the web interface. This report documents the motivation, design, implementation, and evaluation of all three stages, the reasoning behind the final architectural pivot, the system's remaining limitations, and directions for future work.
+\end{abstract}
+
+\begin{acknowledgements}
+We would like to thank our supervisor, Tingting Yuan, for her guidance and feedback throughout this capstone project, and IMC University of Applied Sciences Krems for providing the hardware and infrastructure that made this project possible.
+\end{acknowledgements}
+
+\addtoToC{Table of Contents}%
+\tableofcontents%
+\clearpage
+
+\addtoToC{List of Tables}%
+\listoftables
+\clearpage
+
+
+%   MAIN MATTER  %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\mainmatter%
+
+\chapter{Introduction, Project Evolution, and System Architecture}\label{chap:introduction}
+
+Most video footage captured by cameras today is never reviewed by a human being. Surveillance cameras, industrial monitoring feeds, and accessibility-oriented cameras all produce far more footage than anyone has time to watch. If a camera could describe what it sees in natural language as it happens, that stream of text could be searched, logged, filtered, and acted upon automatically -- useful for accessibility tools, industrial safety monitoring, smart-security logging, healthcare monitoring, and research or education.
+
+This capstone tested how far that idea could be pushed on genuinely inexpensive edge hardware: the NVIDIA Jetson Nano, a roughly \$100 single-board computer with a 128-core Maxwell GPU and 4\,GB of shared RAM, under a hard constraint that the system should not depend on a continuous internet connection or a paid cloud API. An edge-AI system that only works when connected to someone else's server is not really an edge-AI system at all. This chapter covers the project's evolution and resulting implementation; later chapters cover our evaluation of it (Chapter~\ref{chap:evaluation}), limitations, future work and conclusions (Chapter~\ref{chap:limitations}), and each member's individual contribution and reflections (Chapter~\ref{chap:contributions}).
+
+Over the course of the project, our understanding of what was achievable on this hardware changed substantially, and the requirements evolved along with it. The system went through three architecturally distinct stages, documented honestly below, including the dead end hit early on, because the reasoning behind each transition matters as much as the final result.
+
+\section{Stage 1: Image Classification with MobileNetV2}
+The project began with the simplest possible approach: run a lightweight image classifier on each frame and display the predicted label. We used MobileNetV2~\cite{sandler2018mobilenetv2} for its speed on the Nano's GPU, but abandoned it almost immediately. A classifier restricted to a fixed vocabulary cannot describe a scene -- it can say "person" and, separately, "laptop", but never "a man standing in front of a computer screen". For a project premised on turning video into readable, searchable descriptions, single-word labels were not an acceptable foundation.
+
+\section{Stage 2: On-Device Video Captioning with ViT-GPT2}
+The second stage replaced the classifier with \texttt{nlpconnect/vit-gpt2-image-captioning}~\cite{nlpconnect2022}, an encoder-decoder model producing full natural-language captions, presented at the project's mid-capstone milestone. Around it, the team built the application architecture that still underlies the current system: a \texttt{FrameSampler} throttling how often frames are sent for captioning, and a Flask web application exposing an MJPEG stream, a caption overlay, and a small REST API, with captioning running in a background thread so the live stream stayed smooth (27--31\,FPS) even while a caption was still generating (Section~\ref{sec:nano-app} covers this in detail). It worked -- real, mostly sensible captions, no internet connection, no per-request cost -- but at 7--10\,s per caption it was better described as an offline logging tool than a real-time system (Chapter~\ref{chap:evaluation}).
+
+\section{Stage 3: Distributed, Self-Hosted Inference}\label{sec:stage3}
+By the final weeks, benchmarking (Chapter~\ref{chap:evaluation}) had shown that the Nano's captioning latency came from GPT-2's autoregressive decoding and limited compute, not a fixable inefficiency in our own code, and that on-device compression alone could shrink the model without solving the latency problem. Faced with that ceiling, we considered three ways forward: further on-device acceleration via TensorRT; a commercial frontier vision-language model API; or offloading inference to hardware we already owned. We chose the third option. A metered third-party API adds an ongoing per-request cost and rate limits awkward for continuous captioning, and sending a continuous camera feed to an external company's servers works against the project's original premise of a self-contained, privacy-respecting edge system -- swapping "the Nano can't run this locally" for "someone else's cloud runs this instead" does not really solve the problem we set out to solve. Most practically, one of our own laptops already had an idle RTX~4070 with 8\,GB of VRAM, capable of running a much larger model at zero marginal cost per caption. We built a Flask inference server (\texttt{server.py}) running BLIP-2~\cite{li2023blip2} (\texttt{Salesforce/blip2-opt-2.7b}) on the laptop, and added a \texttt{RemoteCaptioner} backend on the Nano that POSTs each sampled frame over HTTP instead of running \texttt{ImageCaptioner} locally -- the Nano still owns the camera, sampling, and web UI; only the expensive forward pass moved. This pivot happened under real time pressure, in the final days before submission, once it was clear the on-device version alone would not make a convincing real-time demonstration.
+
+\section{Summary}
+Table~\ref{tab:evolution-summary} summarizes the three stages. Output quality improved monotonically (labels, then sentences, then better sentences), while latency did not meaningfully improve until the location of the computation itself changed.
+
+\begin{table}[!h]
+\centering
+\small
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\textbf{Stage} & \textbf{Model} & \textbf{Runs on} & \textbf{Output} & \textbf{Outcome} \\
+\midrule
+1. Classification & MobileNetV2 & Nano GPU & Fixed-vocab.\ label & Abandoned \\
+2. On-device caption. & ViT-GPT2 & Nano GPU & Sentence, 7--10\,s & Works, too slow \\
+3. Distributed caption. & BLIP-2 & Laptop GPU (LAN) & Sentence, 0.7--0.9\,s & Current system \\
+\bottomrule
+\end{tabular}
+\caption{\label{tab:evolution-summary}Summary of the three architectural stages of the project.}
+\end{table}
+
+
+\section{Nano-Side Application and Captioning Backends}\label{sec:nano-app}
+The Nano-side application (\texttt{src/}) handles camera capture, frame sampling, the web interface, and -- when no remote server is configured -- local captioning. It is a Flask application (\texttt{app.py}) with four routes: \texttt{GET /} serves the main page, \texttt{GET /video\_feed} streams MJPEG video with the caption burned in as an overlay, \texttt{GET /api/caption} returns the latest caption and timing statistics as JSON, and \texttt{GET/POST /api/config} reads or changes parameters at runtime. A \texttt{FrameSampler} decouples the camera's frame rate from the much slower captioning rate, and captioning always runs on a background thread so a slow caption never stalls the video stream. The captioner module defines three classes: \texttt{ImageCaptioner} lazily loads ViT-GPT2 and runs it locally; \texttt{RemoteCaptioner} instead JPEG-encodes a frame and POSTs it to a configured server URL; \texttt{VideoCaptioner} selects between them at construction time depending on whether a server URL is configured -- a single value exposed as a \texttt{--server-url} command-line flag, letting the same Nano-side codebase run in either fully offline or distributed mode.
+
+\section{Laptop Inference Server and Repository Consolidation}
+The laptop-side server (\texttt{laptop/server.py}) is a small Flask application with two routes: \texttt{GET /health}, used by the Nano to confirm the server is reachable before starting, and \texttt{POST /caption}, which decodes a JPEG frame, runs it through BLIP-2, and returns the caption with its inference time. The model loads eagerly at start-up so the first caption a user sees is not artificially slow: the Nano captures and samples frames locally, POSTs each one to the laptop's \texttt{/caption} endpoint, and displays the returned caption as an overlay on its own video stream -- only the expensive forward pass moved off the Nano. For most of the project this server and the Nano-side code (edited over an SSHFS mount to the device) lived in two separate locations; for submission, both were merged into the repository accompanying this report (\texttt{src/} and \texttt{laptop/}), with a single \texttt{README.md} covering deployment across both real devices and a \texttt{run\_local\_demo.sh} script that runs both roles on one machine for grading without a physical Jetson Nano.
+
+
+\chapter{Evaluation}\label{chap:evaluation}
+
+\section{On-Device Performance (Stage 2)}\label{sec:eval-ondevice}
+Using the project's benchmarking suite (\texttt{src/benchmark.py}), we swept camera resolution, beam-search width, caption length, FP16 vs.\ FP32 precision, and frame-sampling interval. Resolution had almost no effect on latency (Table~\ref{tab:resolution-sweep}): the ViT encoder internally resizes every input to a fixed $224\times224$ grid, so a larger input adds preprocessing overhead but essentially no extra model computation. The sampling interval was similarly uninformative: whether frames were sampled every 0.5--5\,s, the system produced only 0.071--0.088 captions per second in steady state, confirming that the model itself, not the camera pipeline, was the bottleneck.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{@{}lc@{}}
+\toprule
+\textbf{Resolution} & \textbf{Avg.\ inference time} \\
+\midrule
+160$\times$120  & $\approx$7.4\,s \\
+640$\times$480  & $\approx$7.2\,s \\
+1280$\times$720 & $\approx$5.96\,s (fastest observed) \\
+\bottomrule
+\end{tabular}
+\caption{\label{tab:resolution-sweep}Effect of resolution on ViT-GPT2 inference time. Differences are within normal run-to-run variance.}
+\end{table}
+
+In parallel, we applied dynamic INT8 quantization to the GPT-2 decoder's linear layers (\texttt{src/optimizer.py}), reducing on-disk model size from $\approx$900\,MB to $\approx$225\,MB -- a $4\times$ reduction -- with no retraining and no observable quality loss, and exported the ViT encoder to ONNX as a stepping stone toward TensorRT (not completed within the project timeline; see Section~\ref{sec:future-work}). Quantization made the model smaller and cheaper to load, but did not reduce the number of sequential decoding steps GPT-2 performs per caption, so it did not solve the underlying latency problem.
+
+\section{Distributed Architecture (Stage 3)}\label{sec:eval-distributed}
+The distributed configuration was validated with the Nano-side application and the laptop server running as separate processes communicating over a local network. For grading without two physical devices, the same architecture also runs as two processes on one machine (\texttt{run\_local\_demo.sh}), which is how our own validation below was performed, using the laptop's own webcam; the network round-trip characteristics are still representative since both processes communicate over HTTP rather than in-process.
+
+In repeated local validation runs, the distributed configuration consistently returned captions in roughly 700--900\,ms -- including JPEG encoding, the network round trip, and the BLIP-2 forward pass -- while the video stream continued at 27--31\,FPS, unaffected by captioning latency (background threading decouples the two regardless of which backend performs inference). Table~\ref{tab:latency-comparison} compares both configurations directly: roughly an order-of-magnitude reduction in caption latency, using hardware the team already owned, at no per-request cost, and without sending data to a third party. The system also still degrades gracefully to the fully offline \texttt{ImageCaptioner} path if the server URL is left unset.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Metric} & \textbf{Stage 2 (Nano-only)} & \textbf{Stage 3 (distributed)} \\
+\midrule
+Model & ViT-GPT2 & BLIP-2 (OPT-2.7B) \\
+Inference runs on & Jetson Nano GPU & Laptop RTX 4070 GPU \\
+Caption latency & 7--10\,s & 0.7--0.9\,s \\
+Video frame rate & 27--31\,FPS & 27--31\,FPS \\
+Internet required & No & No (LAN only) \\
+Per-request cost & None & None \\
+\bottomrule
+\end{tabular}
+\caption{\label{tab:latency-comparison}On-device vs.\ distributed configuration, measured on the same Nano-side application.}
+\end{table}
+
+
+\chapter{Limitations, Future Work, and Conclusion}\label{chap:limitations}
+
+\section{Limitations}
+Caption quality issues observed on-device include repetition (e.g.\ "a man wearing a hat and a hat"), incorrect labels from unusual angles, and shape confusion (e.g.\ wallet vs.\ phone); greedy decoding (beam width 1) likely contributes. Both configurations caption each frame independently with no temporal awareness, describing static scenes rather than actions. The distributed configuration adds its own limitations: it depends on the local network link (though it degrades gracefully to the offline fallback); the inference server processes one request at a time by design to keep GPU memory predictable, which would need revisiting to serve multiple clients; and the API currently has no authentication, acceptable on a trusted network but not for wider deployment.
+
+\section{Future Work}\label{sec:future-work}
+We see four concrete directions for future work. First, completing the TensorRT deployment the ONNX export was intended to enable could plausibly deliver a two-to-five-times on-device speedup. Second, our evaluation of caption quality has relied on manual inspection; adopting objective metrics such as BLEU~\cite{papineni2002bleu} or CIDEr~\cite{vedantam2015cider} against a labeled dataset (a scorer already exists in \texttt{benchmark.py}, though the shipped \texttt{samples/accuracy.csv} is currently only a template) would enable rigorous evaluation. Third, wider beam search, particularly on the laptop-hosted model where latency budget allows, could reduce repetition. Fourth, the distributed architecture has not yet been benchmarked as rigorously as the on-device configuration; a systematic sweep across network conditions and concurrent-client counts, alongside adding basic API authentication, would be a natural next step.
+
+\section{Conclusion}
+This project tested whether a low-cost edge device could turn a live camera feed into meaningful natural-language descriptions without cloud infrastructure, and the answer changed as the project progressed. A fixed-vocabulary classifier was insufficient. A genuine captioning model, ViT-GPT2, ran entirely on the Jetson Nano and proved the core idea works, but at 7--10\,s per caption it suited delayed logging rather than real-time use. Benchmarking showed this latency was a property of autoregressive generation on limited compute, not something tunable away, and that compression alone could shrink the model without solving the speed problem. Faced with that ceiling in the final days of the project, rather than reaching for a paid frontier-model API, we built a small distributed system of our own: the Nano keeps capturing video and serving the web interface, while a larger BLIP-2 model self-hosted on a laptop the team already owned handles the expensive part over the local network, bringing latency under a second. The result is a capable edge-monitoring and logging tool with a genuinely responsive demo experience, rather than a solution for time-critical use cases -- with a reasonably clear path to closing that gap, as discussed above.
+
+
+\chapter{Individual Contributions and Self-Reflection}\label{chap:contributions}
+
+\section{Individual Contributions}
+Table~\ref{tab:contributions} states each member's contribution across the on-device and distributed phases.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{@{}p{2.4cm}p{5.3cm}p{5.3cm}@{}}
+\toprule
+\textbf{Member} & \textbf{On-device phase (Stage 2)} & \textbf{Distributed phase (Stage 3)} \\
+\midrule
+Florian Koehl &
+Camera pipeline, streaming architecture, Flask app, REST API, background-threaded captioning &
+Laptop inference server, \texttt{RemoteCaptioner} client, repository merge, README and \texttt{run\_local\_demo.sh} \\
+\addlinespace
+Artur Volkov &
+FP16 inference, INT8 quantization of the decoder, ONNX export of the encoder &
+Evaluated TensorRT vs.\ offloading, selected and configured BLIP-2 on the laptop server \\
+\addlinespace
+Maya Churkina &
+Benchmarking suite (resolution, beams, sample-rate, precision), evaluation methodology &
+Accuracy-scoring harness (token F1, Jaccard, string similarity), codebase clean-up \\
+\bottomrule
+\end{tabular}
+\caption{\label{tab:contributions}Individual contributions by project phase.}
+\end{table}
+
+
+\section{Self-Reflection}\label{chap:reflection}
+
+\textbf{Florian Koehl.} Working on the streaming architecture early gave me a solid mental model of the codebase by the time we hit the Nano's performance ceiling, which made the final pivot to a distributed architecture feel natural rather than a rewrite. I would have prototyped offloading much earlier instead of treating it as a last resort -- we validated in the final week an architecture we could have benchmarked for half the semester. Merging two separately developed codebases at the very end also taught me to keep deployable code in one repository from day one.
+
+\textbf{Artur Volkov.} The optimization work was a lesson in measuring before optimizing: quantization delivered an easy $4\times$ size reduction, but not every performance problem is solvable by shrinking a model. GPT-2's autoregressive decoding was always going to be the bottleneck regardless of precision or footprint. I would profile the encoder and decoder separately, and earlier, to surface that limitation before investing in optimizations that could only address part of the problem.
+
+\textbf{Maya Churkina.} Designing a fair benchmark for an open-ended task like captioning was harder than expected -- latency is easy to measure precisely, caption quality much less so, and our reliance on manual inspection is a gap I'd close first if we continued this work. I'm glad we built the scoring infrastructure before the deadline, even though the labeled dataset to run it on never got populated. The resolution and sampling-interval results were genuinely surprising and were the clearest evidence that the bottleneck was the model itself, which directly shaped the decision to offload inference in Stage 3.
+
+
+%   BACK MATTER  %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\backmatter%
+	\addtoToC{Bibliography}
+	\bibliographystyle{IEEEtranS}
+ \typeout{}
+	\bibliography{references}
+
+
+\begin{appendices}
+\chapter{Reproducing the Results}
+
+The source code accompanying this report is fully documented in its \texttt{README.md}. For convenience, the key commands are repeated here.
+
+\section{Running the distributed system on a single machine}
+\begin{lstlisting}[breaklines=true]
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+pip install -r requirements.txt -r laptop/requirements.txt
+./run_local_demo.sh
+\end{lstlisting}
+This starts the laptop inference server, waits for it to become healthy, then starts the Nano-side application using the local machine's own webcam. Once ready, the web interface is available at \texttt{http://localhost:5000}.
+
+\section{Running the benchmarking and optimization suites}
+\begin{lstlisting}[breaklines=true]
+cd src
+python benchmark.py --resolution   # or --beams / --max-length / --precision / --sample-rate
+python optimizer.py --quantize     # or --export-onnx / --prune 0.3 / --compare
+\end{lstlisting}
+
+\end{appendices}
+\end{document}
