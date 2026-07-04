@@ -4,8 +4,9 @@ Nano Caption – lightweight video captioning on Jetson Nano.
 Modes of operation:
   python main.py              → launch Flask web server (default)
   python main.py --headless   → terminal-only captioning (no web UI)
-  python main.py --benchmark  → run benchmarks (see benchmark.py)
-  python main.py --optimize   → run optimizer (see optimizer.py)
+
+For benchmarking and model optimization, run benchmark.py / optimizer.py
+directly — they are standalone scripts, not modes of this CLI.
 """
 
 import argparse
@@ -61,6 +62,8 @@ def run_web(args):
     config["use_fp16"] = not args.fp32
     config["max_length"] = args.max_length
     config["num_beams"] = args.beams
+    config["server_url"] = args.server_url or ""
+    config["prompt"] = args.prompt or ""
     app_main()
 
 
@@ -80,6 +83,11 @@ def main():
                         help="Max caption token length (default: 30)")
     parser.add_argument("--fp32", action="store_true",
                         help="Use FP32 instead of FP16")
+    parser.add_argument("--server-url", type=str, default="",
+                        help="Offload captioning to this laptop inference server "
+                             "(e.g. http://<laptop-ip>:5001) instead of running ViT-GPT2 locally")
+    parser.add_argument("--prompt", type=str, default="",
+                        help="Optional prompt passed to the remote server (e.g. for BLIP-2)")
     args = parser.parse_args()
 
     if args.headless:

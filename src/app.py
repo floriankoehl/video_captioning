@@ -26,7 +26,7 @@ DEFAULT_CONFIG = {
     "num_beams": 1,
     # Set to "http://<laptop-ip>:5001" to offload inference to the laptop.
     # Leave empty to run ViT-GPT2 locally on the Nano.
-    "server_url": "",
+    "server_url": "http://localhost:5001",
     "prompt": "",
 }
 
