@@ -1,6 +1,11 @@
 """
 Image captioning module for Jetson Nano.
-Uses ViT-GPT2 (nlpconnect/vit-gpt2-image-captioning) to generate real captions.
+
+Two backends:
+  - RemoteCaptioner: POSTs frames to a laptop inference server (BLIP-2)
+  - ImageCaptioner:  runs ViT-GPT2 locally on the Nano (fallback)
+
+Set server_url in app.py config to choose which one is used.
 """
 
 import time
@@ -10,7 +15,7 @@ from PIL import Image
 
 
 class ImageCaptioner:
-    """Image captioner using ViT-GPT2 — generates real captions from frames."""
+    """Local captioner using ViT-GPT2 — runs on the Nano GPU."""
 
     MODEL_ID = "nlpconnect/vit-gpt2-image-captioning"
 
@@ -23,7 +28,6 @@ class ImageCaptioner:
         self._processor = None
         self._tokenizer = None
 
-    # ── lazy loading ───────────────────────────────────────────────
     def _load(self):
         import torch
         from transformers import VisionEncoderDecoderModel, ViTImageProcessor, AutoTokenizer
@@ -61,7 +65,6 @@ class ImageCaptioner:
             self._load()
         return self._tokenizer
 
-    # ── public API ─────────────────────────────────────────────────
     def caption(self, frame: np.ndarray) -> tuple[str, float]:
         import torch
 
@@ -81,18 +84,59 @@ class ImageCaptioner:
         return caption, elapsed
 
 
+class RemoteCaptioner:
+    """Sends frames to the laptop inference server instead of running locally."""
+
+    def __init__(self, server_url: str, prompt: str | None = None, timeout: float = 10.0):
+        self.server_url = server_url.rstrip("/")
+        self.prompt = prompt
+        self.timeout = timeout
+
+    def caption(self, frame: np.ndarray) -> tuple[str, float]:
+        import urllib.request
+        import urllib.parse
+        import json
+
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if not ok:
+            raise RuntimeError("failed to encode frame")
+
+        url = f"{self.server_url}/caption"
+        if self.prompt:
+            url += "?" + urllib.parse.urlencode({"prompt": self.prompt})
+
+        req = urllib.request.Request(
+            url,
+            data=buf.tobytes(),
+            headers={"Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+
+        t0 = time.time()
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            body = json.loads(resp.read())
+        elapsed = time.time() - t0
+
+        return body["caption"], elapsed
+
+
 class VideoCaptioner:
     """
-    Combines camera capture + frame sampling + image captioning.
+    Combines camera capture + frame sampling + captioning.
+    Uses RemoteCaptioner when server_url is set, ImageCaptioner otherwise.
     Keeps the latest caption available for the web UI.
     """
 
     def __init__(self, camera_id=0, resolution=(640, 480),
-                 sample_interval=2.0, **captioner_kwargs):
+                 sample_interval=2.0, server_url: str | None = None,
+                 prompt: str | None = None, **captioner_kwargs):
         self.camera_id = camera_id
         self.resolution = resolution
         self.sample_interval = sample_interval
-        self.captioner = ImageCaptioner(**captioner_kwargs)
+        if server_url:
+            self.captioner = RemoteCaptioner(server_url, prompt=prompt)
+        else:
+            self.captioner = ImageCaptioner(**captioner_kwargs)
         self.last_caption = "warming up …"
         self.last_inference_ms = 0.0
         self.fps = 0.0
@@ -123,24 +167,38 @@ class VideoCaptioner:
         return text
 
     def draw_overlay(self, frame: np.ndarray) -> np.ndarray:
-        """Draw the latest caption + stats on the frame."""
         h, w = frame.shape[:2]
-        overlay = frame.copy()
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.55
+        thickness = 1
 
-        # Semi-transparent black bar at the bottom
-        bar_h = 60
+        # Wrap caption to fit frame width
+        words = self.last_caption.split()
+        lines, line = [], ""
+        for word in words:
+            test = (line + " " + word).strip()
+            (tw, _), _ = cv2.getTextSize(test, font, font_scale, thickness)
+            if tw > w - 20 and line:
+                lines.append(line)
+                line = word
+            else:
+                line = test
+        if line:
+            lines.append(line)
+
+        line_h = 20
+        bar_h = line_h * len(lines) + 24
+        overlay = frame.copy()
         cv2.rectangle(overlay, (0, h - bar_h), (w, h), (0, 0, 0), -1)
         frame = cv2.addWeighted(overlay, 0.6, frame, 0.4, 0)
 
-        # Caption text
-        cv2.putText(frame, self.last_caption,
-                    (10, h - 30), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6, (255, 255, 255), 2, cv2.LINE_AA)
+        for i, ln in enumerate(lines):
+            y = h - bar_h + 16 + i * line_h
+            cv2.putText(frame, ln, (10, y), font, font_scale,
+                        (255, 255, 255), thickness, cv2.LINE_AA)
 
-        # Stats line
         stats = f"Inference: {self.last_inference_ms:.0f}ms | FPS: {self.fps:.1f}"
-        cv2.putText(frame, stats,
-                    (10, h - 8), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.4, (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.putText(frame, stats, (10, h - 5), font,
+                    0.4, (180, 180, 180), 1, cv2.LINE_AA)
 
         return frame

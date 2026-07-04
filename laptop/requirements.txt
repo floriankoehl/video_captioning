@@ -1,0 +1,11 @@
+# Install PyTorch first (CUDA 12.x):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+#
+# Then:
+#   pip install -r requirements.txt
+
+transformers>=4.37
+accelerate>=0.26
+flask>=3.0
+opencv-python>=4.9
+pillow>=10.0

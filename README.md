@@ -1,179 +1,219 @@
-# NanoCaption 🎥
+# Video Captioning — Distributed Setup
 
-**Real-time video captioning on a $100 edge device — no cloud, no internet required.**
+Real-time video captioning split across two devices:
 
-Built as a Data Science Capstone project at IMC University of Applied Sciences Krems (April 2026).  
-**Team:** Maya Churkina · Artur Volkov · Florian Koehl  
-**Supervisor:** Tingting Yuan
+- **Jetson Nano** — captures camera frames, runs the web UI
+- **Laptop (RTX 4070)** — runs BLIP-2 inference, returns captions over the network
 
----
-
-## What It Does
-
-NanoCaption runs a Vision Transformer + GPT-2 language model entirely on an NVIDIA Jetson Nano, generating natural-language captions from a live camera feed in real time.
-
-```
-"a man standing in front of a computer screen"   ⏱ 7808ms · 📹 27.8 FPS
-"a laptop computer sitting on top of a desk"      ⏱ 8218ms · 📹 31.2 FPS
-"a woman in a black shirt is holding a cell phone" ⏱ 9940ms · 📹 31.1 FPS
-```
-
----
-
-## Results
-
-| Metric | Value |
-|--------|-------|
-| Inference time per frame | 7–10 seconds |
-| Video stream FPS | 27–31 FPS (background thread) |
-| Hardware cost | ~$100 (Jetson Nano) |
-| Model size (FP16) | ~900MB |
-| Model size after INT8 quantization | ~225MB (4× reduction) |
-
-> Video stream runs at full FPS regardless of inference time — captioning happens in a background thread so the stream never freezes.
+The Nano was too slow running the model locally (~8s per caption with ViT-GPT2). Offloading inference to the laptop brings this down to ~700–900ms while keeping the Nano as the camera and web server.
 
 ---
 
 ## Architecture
 
 ```
-📷 Camera (USB/CSI)
-    ↓  OpenCV
-⏱ sampler.py       — time-based frame skip (0.2s default)
-    ↓
-🧠 captioner.py    — ViT-GPT2 in FP16 on Jetson GPU (background thread)
-    ↓
-🌐 app.py          — Flask server · MJPEG stream · REST API
+Jetson Nano                          Laptop (RTX 4070)
+─────────────────────────────        ──────────────────────────────
+📷 USB Camera
+    │ OpenCV
+    ▼
+⏱  FrameSampler (1s interval)
+    │ JPEG frame
+    ▼
+🌐 app.py (Flask :5000)  ──POST /caption──▶  🖥  server.py (Flask :5001)
+    │  ◀──{"caption": "..."}──────────────        │ BLIP-2 OPT-2.7B (fp16)
+    ▼                                             │ ~700ms per frame
+📺 Web UI + MJPEG stream                         └──────────────────────────
+   http://<nano-ip>:5000
 ```
 
-**Model:** [`nlpconnect/vit-gpt2-image-captioning`](https://huggingface.co/nlpconnect/vit-gpt2-image-captioning) (HuggingFace)
-
-**Hardware:** NVIDIA Jetson Nano — 128-core Maxwell GPU · 4GB RAM
+The Nano sends JPEG frames to the laptop via HTTP POST. The laptop runs BLIP-2 on the GPU and returns a JSON caption. The Nano displays it in the web UI and as an overlay on the video stream.
 
 ---
 
 ## Project Structure
 
 ```
-src/
-├── main.py          # CLI router — 4 modes: web / headless / benchmark / optimize
-├── sampler.py       # FrameSampler — time-based frame skip
-├── captioner.py     # AI core — ViT-GPT2 in FP16, background thread, FPS tracking
-├── app.py           # Flask server — MJPEG stream · /api/caption · /api/config
-├── benchmark.py     # Automated parameter sweep → CSV logs
-└── optimizer.py     # INT8 quantization + ONNX export
-
-models/              # Optimized model exports
-logs/
-└── benchmark_results.csv
+video-captioning/
+├── README.md                  ← you are here
+├── local/                     ← runs on the laptop
+│   ├── requirements.txt
+│   └── src/
+│       └── server.py          ← BLIP-2 inference server
+└── remote/                    ← runs on the Jetson Nano (SSHFS-mounted for editing)
+    ├── requirements.txt
+    └── src/
+        ├── app.py             ← Flask web server + camera loop
+        ├── captioner.py       ← RemoteCaptioner (HTTP) or local ViT-GPT2
+        ├── sampler.py         ← time-based frame sampler
+        └── templates/
+            └── index.html     ← web UI
 ```
 
 ---
 
-## Getting Started
+## Deployment
 
-### Requirements
+### 1. Laptop — Inference Server
 
-- NVIDIA Jetson Nano with JetPack installed
-- Python 3.8+
-- USB or CSI camera module
-
-### Installation
+**Requirements:** Python 3.12, CUDA-capable GPU (~5 GB VRAM for fp16)
 
 ```bash
-git clone https://github.com/Artrvlk/nanocaption
-cd nanocaption
+cd local
+
+# Create venv with Python 3.12 (3.14 not supported by PyTorch)
+python3.12 -m venv .venv
+source .venv/bin/activate
+
+# Install PyTorch with CUDA (adjust cu121 to match your driver)
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+
 pip install -r requirements.txt
 ```
 
-### Running
+Start the server:
 
 ```bash
-# Web UI with live stream
-python src/main.py --mode web
-
-# Headless (no display)
-python src/main.py --mode headless
-
-# Benchmark parameter sweep
-python src/main.py --mode benchmark
-
-# Run optimizations (INT8 + ONNX)
-python src/main.py --mode optimize
+python src/server.py
 ```
 
-### Web UI
+First run downloads ~10 GB of BLIP-2 weights to `~/.cache/huggingface/`. Subsequent starts load from cache in ~10 seconds.
 
-Once running, open your browser at `http://<jetson-ip>:5000`  
-The UI shows the live MJPEG stream with inference time and FPS overlaid.
+You should see:
+```
+[server] loading Salesforce/blip2-opt-2.7b on cuda fp16=True …
+[server] ready  (VRAM: 7200 MB)
+[server] listening on 0.0.0.0:5001
+```
 
-**REST API endpoints:**
-- `GET /api/caption` — latest caption + inference time
-- `GET /api/config` — current model configuration
-
----
-
-## Benchmarking
-
-`benchmark.py` sweeps key parameters and logs all results to `logs/benchmark_results.csv`:
-
-| Parameter | Values tested |
-|-----------|--------------|
-| Resolution | 160×120 · 320×240 · 480×360 · 640×480 · 800×600 · 1280×720 |
-| Beam count | 1 · 2 · 4 · 8 |
-| Max token length | 10 · 20 · 30 · 40 · 50 |
-| Precision | FP32 · FP16 |
-| Sample interval | 0.5s · 1.0s · 2.0s · 5.0s |
-
-**Key finding:** Resolution has surprisingly little effect on inference time — ViT internally resizes all inputs to 224×224. The fastest result was actually at 1280×720 (5961ms).
+**Verify it works:**
+```bash
+curl -X POST http://localhost:5001/caption \
+     --data-binary @/path/to/image.jpg \
+     -H "Content-Type: application/octet-stream"
+# → {"caption": "a group of people sitting at a table", "inference_ms": 712.3}
+```
 
 ---
 
-## Optimization
+### 2. Jetson Nano — Camera + Web UI
 
-`optimizer.py` applies two techniques:
+SSH into the Nano:
+```bash
+ssh root1@<nano-ip>
+```
 
-**INT8 Dynamic Quantization**
+**First-time setup:**
+```bash
+cd ~/nano-caption
+python3 -m venv venv
+source venv/bin/activate
+pip install flask opencv-python pillow
+```
+
+**Configure the laptop IP** — in `src/app.py`, find `DEFAULT_CONFIG` and set:
 ```python
-torch.quantization.quantize_dynamic(model, ...)
+"server_url": "http://<laptop-ip>:5001",
 ```
-- Applied to GPT-2 decoder Linear layers
-- Model size: ~900MB → ~225MB (4× reduction)
-- No retraining required
+The laptop's IP is shown in the server startup output (e.g. `http://10.26.193.8:5001`).
 
-**ONNX Export**
+**Start the app:**
+```bash
+cd ~/nano-caption
+source venv/bin/activate
+cd src && python app.py
+```
+
+You should see:
+```
+[app] warming up captioning model …
+[captioner] a group of people sitting at a table (823ms)
+[app] ready – starting web server on 0.0.0.0:5000
+```
+
+Open the web UI in a browser: `http://<nano-ip>:5000`
+
+---
+
+## Startup Order
+
+Always start the **laptop server first**, then the Nano. The Nano does a warmup caption on boot — if the laptop server isn't up yet, the warmup will fail with a connection error.
+
+```
+1. Laptop:  python src/server.py
+2. Nano:    python src/app.py
+3. Browser: http://<nano-ip>:5000
+```
+
+---
+
+## Switching Back to Local Inference (Nano-only)
+
+To run ViT-GPT2 on the Nano without the laptop, set `server_url` to empty in `remote/src/app.py`:
+
 ```python
-torch.onnx.export(model, dummy_input, 'model.onnx')
+"server_url": "",
 ```
-- Enables TensorRT acceleration on the Jetson GPU
-- Cross-platform deployment without PyTorch dependency
+
+This falls back to the original `ImageCaptioner` (ViT-GPT2) running locally. Inference will be ~8s per frame instead of ~800ms.
 
 ---
 
-## Known Limitations
+## Configuration
 
-| Issue | Cause |
-|-------|-------|
-| Repetition errors (`"a hat and a hat"`) | Greedy beam=1 decoding fixates on salient features — increase beam count |
-| Wrong object labels at unusual angles | ViT-GPT2 trained on standard orientations |
-| Shape confusion at low resolution | Similar shapes at 320×240 are visually indistinguishable |
+The web UI exposes a few controls. You can also POST to `/api/config` on the Nano directly:
 
----
-
-## Tech Stack
-
-`Python` · `PyTorch` · `HuggingFace Transformers` · `Flask` · `OpenCV` · `Linux` · `NVIDIA Jetson Nano`
+| Field | Default | Description |
+|---|---|---|
+| `sample_interval` | `1.0` | Seconds between caption requests |
+| `resolution` | `[320, 240]` | Camera capture resolution |
+| `server_url` | `"http://..."` | Laptop inference server URL |
+| `prompt` | `""` | Optional prompt for BLIP-2 (e.g. `"Question: What is happening? Answer:"`) |
 
 ---
 
-## Use Cases
+## Troubleshooting
 
-- ♿ **Accessibility** — wearable cameras that narrate the environment offline
-- 🏭 **Industrial monitoring** — detect anomalies on factory floors
-- 🔒 **Smart security** — generate searchable text logs from CCTV footage
-- 🚗 **Autonomous vehicles** — interpret scenes entirely offline at the edge
-- 🏥 **Healthcare** — monitor patient rooms and log activity automatically
+**`ModuleNotFoundError: No module named 'flask'` on the Nano**
+The venv isn't activated. Run:
+```bash
+source ~/nano-caption/venv/bin/activate
+```
+Or call Python directly:
+```bash
+~/nano-caption/venv/bin/python src/app.py
+```
+
+**`ERROR: Could not find a version that satisfies the requirement torch`**
+Python 3.14 is not supported. Create the venv with Python 3.12:
+```bash
+python3.12 -m venv .venv
+```
+
+**Caption says "warming up…" and never updates**
+Check that the laptop server is reachable from the Nano:
+```bash
+curl http://<laptop-ip>:5001/health
+# → {"status": "ok", "model": "Salesforce/blip2-opt-2.7b"}
+```
+If it times out, check your firewall: `sudo ufw allow 5001` on the laptop.
+
+**Camera not opening on the Nano**
+```bash
+ls /dev/video*   # should show /dev/video0
+python3 -c "import cv2; cap = cv2.VideoCapture(0); print(cap.isOpened())"
+```
 
 ---
 
-*IMC University of Applied Sciences Krems · Data Science Capstone · 2026*
+## Hardware
+
+| Device | Role | Key specs |
+|---|---|---|
+| NVIDIA Jetson Nano | Camera + web server | 128-core Maxwell GPU, 4 GB RAM |
+| Laptop (Legion 5) | Inference server | RTX 4070 8 GB, Arch Linux |
+
+---
+
+*IMC University of Applied Sciences Krems · Data Science Capstone · 2026*  
+*Team: Maya Churkina · Artur Volkov · Florian Koehl · Supervisor: Tingting Yuan*

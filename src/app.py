@@ -18,12 +18,16 @@ from sampler import FrameSampler
 # ── configuration defaults ─────────────────────────────────────────
 DEFAULT_CONFIG = {
     "camera_id": 0,
-    "resolution": [320, 240],  # Reduced for minimal load
-    "sample_interval": 0.2,   # seconds between captions
+    "resolution": [320, 240],
+    "sample_interval": 0.2,
     "device": "cuda",
-    "use_fp16": True,         # FP16 on GPU — faster inference
+    "use_fp16": True,
     "max_length": 20,
-    "num_beams": 1,           # greedy decoding — fastest
+    "num_beams": 1,
+    # Set to "http://<laptop-ip>:5001" to offload inference to the laptop.
+    # Leave empty to run ViT-GPT2 locally on the Nano.
+    "server_url": "",
+    "prompt": "",
 }
 
 # ── globals ────────────────────────────────────────────────────────
@@ -38,12 +42,15 @@ def build_vc():
     global vc
     if vc is not None:
         vc.release()
-        vc = None  # Ensure clean release
+        vc = None
     try:
         vc = VideoCaptioner(
             camera_id=config["camera_id"],
             resolution=tuple(config["resolution"]),
             sample_interval=config["sample_interval"],
+            server_url=config["server_url"] or None,
+            prompt=config["prompt"] or None,
+            # local-only kwargs (ignored when server_url is set)
             use_fp16=config["use_fp16"],
             max_length=config["max_length"],
             num_beams=config["num_beams"],
@@ -86,12 +93,10 @@ def generate_frames():
         if frame is None:
             continue
 
-        # Compute display FPS
         now = time.time()
         vc.fps = 1.0 / max(now - prev_time, 1e-6)
         prev_time = now
 
-        # Kick off captioning in the background — skip if already running
         if not _caption_running:
             _caption_running = True
             threading.Thread(target=_run_caption_async, args=(frame.copy(),), daemon=True).start()
@@ -130,22 +135,18 @@ def api_config():
     global config
     if request.method == "POST":
         data = request.get_json(force=True)
-        allowed = {"sample_interval", "max_length", "num_beams", "resolution", "use_fp16"}
+        allowed = {"sample_interval", "max_length", "num_beams", "resolution", "use_fp16", "server_url", "prompt"}
         old_resolution = config.get("resolution")
         for k, v in data.items():
             if k in allowed:
                 config[k] = v
-        # If resolution changed, restart server to avoid camera issues
-        #if config.get("resolution") != old_resolution:
-            #import os
-            #os._exit(0)  # Force restart (Flask will reload)
-        # Rebuild with new settings
         try:
             if vc is not None:
                 vc.sample_interval = config["sample_interval"]
-                vc.captioner.max_length = config["max_length"]
-                vc.captioner.num_beams = config["num_beams"]
-                print(f"[config] interval={vc.sample_interval} max_length={vc.captioner.max_length} beams={vc.captioner.num_beams}")
+                vc.captioner.prompt = config["prompt"] or None
+                if not config["server_url"]:
+                    vc.captioner.max_length = config["max_length"]
+                    vc.captioner.num_beams = config["num_beams"]
                 if config["resolution"] != old_resolution:
                     with lock:
                         vc._cap.release()
@@ -155,14 +156,12 @@ def api_config():
                         vc._cap = cv2.VideoCapture(config["camera_id"])
                         vc._cap.set(cv2.CAP_PROP_FRAME_WIDTH, config["resolution"][0])
                         vc._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config["resolution"][1])
-                    print(f"[config] resolution={vc.resolution} camera={config['camera_id']}")
             return jsonify({"status": "ok", "config": config})
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)}), 500
     return jsonify(config)
 
 
-# need cv2 import for MJPEG encoding
 import cv2
 
 
@@ -172,13 +171,11 @@ def main():
     if vc is None:
         print("[app] Failed to initialize VideoCaptioner, exiting")
         return
-    # Warm up the model with a dummy frame so the first real request is fast
     print("[app] warming up captioning model …")
     dummy = vc.read_frame()
     if dummy is not None:
         vc.update_caption(dummy)
     print("[app] ready – starting web server on 0.0.0.0:5000")
-
     app.run(host="0.0.0.0", port=5000, threaded=True)
 
 
